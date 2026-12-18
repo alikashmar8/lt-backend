@@ -8,13 +8,22 @@ import {
   Res,
 } from '@nestjs/common';
 import { Request, Response } from 'express';
-import { Readable } from 'stream';
+import { basename, extname } from 'path';
+import { pipeline, Readable } from 'stream';
 import { AppService } from './app.service';
 import { UploadedFileType } from './common/enums/uploaded-file-type.enum';
+import { parseRange } from './common/utils/functions';
 import { S3Service } from './s3/s3.service';
 import { DataSource } from 'typeorm';
 import { Video } from './videos/entities/video.entity';
 import { Audio } from './audios/entities/audio.entity';
+
+// pipeline (unlike pipe) destroys the S3 stream when the listener leaves, freeing its socket.
+// Both codes just mean the listener left (skip, seek, closed tab): which one fires depends on teardown order.
+const LISTENER_LEFT = ['ERR_STREAM_PREMATURE_CLOSE', 'ECONNRESET'];
+function logStreamError(err: NodeJS.ErrnoException | null) {
+  if (err && !LISTENER_LEFT.includes(err.code)) console.error('media stream', err);
+}
 
 @Controller()
 export class AppController {
@@ -62,8 +71,7 @@ export class AppController {
       const fileSize = fileData.ContentLength;
       const range = req.headers.range;
 
-      let fileName = key.split('/').pop();
-      if (download) {
+      if (download === 'true') {
         const isAudio = type === UploadedFileType.AUDIO;
         const model = isAudio ? Audio : Video;
         const filter = isAudio ? { audioUrl: key } : { videoUrl: key };
@@ -71,24 +79,22 @@ export class AppController {
           where: filter,
           select: ['id', 'title'],
         });
-        console.log('mediaRecord', mediaRecord);
-        
-        if (mediaRecord) {
-          fileName = mediaRecord.title;
-        }
+        const ext = extname(key);
+        const title = mediaRecord?.title?.trim();
+        // Before the other headers: attachment() also sets Content-Type, which ours below overrides.
+        // Express writes filename*=UTF-8''…, so Arabic titles survive.
+        res.attachment(
+          !title
+            ? basename(key)
+            : title.toLowerCase().endsWith(ext.toLowerCase())
+              ? title
+              : title + ext,
+        );
       }
 
-      // Set content disposition based on download parameter
-      const contentDisposition =
-        download === 'true'
-          ? `attachment; filename=${encodeURIComponent(key.split('/').pop())}`
-          : `inline; filename=${encodeURIComponent(key.split('/').pop())}`;
-
-      // Set common headers
       res.setHeader('Content-Type', fileData.ContentType);
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cache-Control', 'public, max-age=86400'); // 1 day caching
-      res.setHeader('Content-Disposition', contentDisposition);
       res.setHeader('ETag', fileData.ETag);
 
       // If no range request, serve the entire file
@@ -97,24 +103,16 @@ export class AppController {
         res.setHeader('Content-Length', fileSize);
         res.status(HttpStatus.OK);
 
-        const readStream = fileStream.Body as Readable;
-        readStream.pipe(res);
+        pipeline(fileStream.Body as Readable, res, logStreamError);
         return;
       }
 
-      // Handle range request
-      const rangeParts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(rangeParts[0], 10);
-      // If end is not specified, use a reasonable chunk size or the end of file
-      const end = rangeParts[1]
-        ? parseInt(rangeParts[1], 10)
-        : Math.min(start + 1024 * 1024 * 5, fileSize - 1); // Default 5MB chunks
-
-      // Validate range
-      if (isNaN(start) || start < 0 || start >= fileSize) {
+      const parsed = parseRange(range, fileSize);
+      if (!parsed) {
         res.setHeader('Content-Range', `bytes */${fileSize}`);
         return res.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE).end();
       }
+      const { start, end } = parsed;
 
       const contentLength = end - start + 1;
       const fileStream = await this.s3Service.getFileStream(key, start, end);
@@ -123,8 +121,7 @@ export class AppController {
       res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
       res.status(HttpStatus.PARTIAL_CONTENT);
 
-      const readStream = fileStream.Body as Readable;
-      readStream.pipe(res);
+      pipeline(fileStream.Body as Readable, res, logStreamError);
     } catch (error) {
       console.error('Error streaming file:', error);
       res.status(HttpStatus.NOT_FOUND).send('File not found');
@@ -134,10 +131,5 @@ export class AppController {
   @Get()
   getHello(): string {
     return this.appService.getHello();
-  }
-
-  @Get('init')
-  async initData() {
-    return await this.appService.initData();
   }
 }
